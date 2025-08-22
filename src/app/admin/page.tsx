@@ -22,21 +22,28 @@ export default function AdminPage() {
   const { toast } = useToast();
 
   useEffect(() => {
-    onAuthStateChanged(auth, async (user) => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
-        const idTokenResult = await user.getIdTokenResult();
-        if (idTokenResult.claims.admin) {
-          setIsAdmin(true);
-          loadAdminData();
-        } else {
-          router.push('/');
+        try {
+            const idTokenResult = await user.getIdTokenResult();
+            if (idTokenResult.claims.admin) {
+              setIsAdmin(true);
+              loadAdminData();
+            } else {
+              toast({ title: "Permission Denied", description: "You are not authorized to view this page.", variant: "destructive" });
+              router.push('/');
+            }
+        } catch (e) {
+             toast({ title: "Authentication Error", description: "Could not verify your admin status.", variant: "destructive" });
+             router.push('/');
         }
       } else {
         router.push('/');
       }
       setIsLoading(false);
     });
-  }, [router]);
+    return () => unsubscribe();
+  }, [router, toast]);
 
   const loadAdminData = async () => {
     try {
@@ -58,9 +65,9 @@ export default function AdminPage() {
       await updateAdminJob({ id: job.id, active: newActiveState });
       setJobs(jobs.map(j => j.id === job.id ? { ...j, active: newActiveState } : j));
       toast({ title: "Success", description: `Job "${job.title}" has been ${newActiveState ? 'activated' : 'deactivated'}.` });
-    } catch (e) {
+    } catch (e: any) {
       console.error("Failed to update job", e);
-      toast({ title: "Error", description: "Failed to update job.", variant: "destructive" });
+      toast({ title: "Error", description: e.message || "Failed to update job.", variant: "destructive" });
     }
   };
 
@@ -74,6 +81,11 @@ export default function AdminPage() {
       toast({ title: "Error", description: "Failed to update application.", variant: "destructive" });
     }
   };
+  
+  const getSalaryText = (salary: Job['salary']) => {
+    return `${salary.min / 1000}k` + (salary.max ? ` - ${salary.max/1000}k` : '') + ` ${salary.currency}`
+  }
+
 
   if (isLoading) {
     return <div>Loading... Checking permissions...</div>;
@@ -104,7 +116,7 @@ export default function AdminPage() {
                 <TableRow key={job.id}>
                   <TableCell>{job.title}</TableCell>
                   <TableCell>{job.company}</TableCell>
-                  <TableCell>{job.salary}</TableCell>
+                  <TableCell>{getSalaryText(job.salary)}</TableCell>
                   <TableCell>
                     <Switch
                       checked={job.active}

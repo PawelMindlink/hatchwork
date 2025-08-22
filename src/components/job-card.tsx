@@ -21,7 +21,7 @@ import { Input } from './ui/input';
 import { useToast } from '@/hooks/use-toast';
 import { getAuth, linkWithCredential, EmailAuthProvider } from 'firebase/auth';
 import { firebaseApp } from '@/lib/firebase';
-import { applyToJob, logEvent } from '@/app/actions';
+import { applyToJob, logEvent, whoami } from '@/app/actions';
 
 const auth = getAuth(firebaseApp);
 
@@ -44,12 +44,18 @@ export function JobCard({ job, onRemove }: JobCardProps) {
     try {
       await applyToJob({ jobId: job.id });
       setIsApplied(true);
+      logEvent({type: 'job_apply', payload: {jobId: job.id}})
       setTimeout(() => onRemove(job.id), 300);
       toast({
         title: "Application Sent!",
         description: `Your application for ${job.title} has been submitted.`,
       });
     } catch(error: any) {
+        if(error.code === 'functions/failed-precondition' && error.details === 'auth/upgrade-required') {
+            // This case is handled by the ApplyDialog showing the modal.
+            // No toast needed here.
+            return;
+        }
       console.error("Apply failed", error);
       toast({
         title: "Application Failed",
@@ -60,6 +66,8 @@ export function JobCard({ job, onRemove }: JobCardProps) {
   }
 
   const { toast } = useToast();
+  
+  const salaryText = ` ${job.salary.min/1000}k` + (job.salary.max ? ` - ${job.salary.max/1000}k` : '') + ` ${job.salary.currency}`
 
   return (
     <Card className={`transition-all duration-300 ${isSkipped ? 'opacity-0 scale-95' : 'opacity-100 scale-100'} flex flex-col`}>
@@ -74,12 +82,17 @@ export function JobCard({ job, onRemove }: JobCardProps) {
         </div>
         <div className="flex items-center text-sm text-muted-foreground">
           <DollarSign className="w-4 h-4 mr-2" />
-          <span>{job.salary}</span>
+          <span>{salaryText}</span>
         </div>
-        {job.reason && (
-          <div className="flex items-start text-sm text-primary">
-            <Sparkles className="w-4 h-4 mr-2 mt-0.5 flex-shrink-0" />
-            <span className="font-medium">{job.reason}</span>
+         {job.reasons && job.reasons.length > 0 && (
+          <div className="space-y-2 text-sm text-primary pt-2">
+            <div className="flex items-start font-medium">
+                <Sparkles className="w-4 h-4 mr-2 mt-0.5 flex-shrink-0" />
+                <span>Why it's a match:</span>
+            </div>
+            <ul className="list-disc pl-8 space-y-1 text-muted-foreground">
+              {job.reasons.map((reason, i) => <li key={i}>{reason}</li>)}
+            </ul>
           </div>
         )}
         <div className="flex flex-wrap gap-2 pt-2">
@@ -103,49 +116,66 @@ function ApplyDialog({ onApply, jobTitle, isApplied }: { onApply: () => Promise<
   const [open, setOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const { toast } = useToast();
-  const user = auth.currentUser;
-
-  const handleSubmit = async () => {
-    if (user?.isAnonymous) {
-      if (!email.match(/^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$/)) {
-        toast({ title: "Invalid Email", description: "Please enter a valid email address.", variant: "destructive" });
-        return;
-      }
-       if (password.length < 6) {
-        toast({ title: "Invalid Password", description: "Password must be at least 6 characters.", variant: "destructive" });
-        return;
-      }
-      setIsLoading(true);
-      try {
-        const credential = EmailAuthProvider.credential(email, password);
-        await linkWithCredential(user, credential);
-        await onApply();
+  
+  const handleOpenChange = async (isOpen: boolean) => {
+    if (isLoading) return;
+    if (!isOpen) {
         setOpen(false);
-      } catch (error: any) {
-        toast({
-          title: "Account Upgrade Failed",
-          description: error.message || "Could not create your account.",
-          variant: "destructive"
-        });
-      } finally {
-        setIsLoading(false);
-      }
-    } else {
-      setIsLoading(true);
-      await onApply();
-      setOpen(false);
-      setIsLoading(false);
+        return;
+    }
+    
+    // Check user auth status before deciding what to do
+    try {
+        const userStatus = await whoami();
+        if (userStatus.providerId === 'anonymous') {
+            // User is anonymous, show the upgrade dialog
+            setOpen(true);
+        } else {
+            // User is already logged in, just apply directly
+            setIsLoading(true);
+            await onApply();
+            setIsLoading(false);
+        }
+    } catch (e) {
+        console.error("Failed to check user status", e);
+        toast({ title: "Error", description: "Could not verify your session. Please try again.", variant: "destructive" });
     }
   }
   
-  const handleOpenChange = (isOpen: boolean) => {
-    if (isLoading) return;
-    // If user is not anonymous, just apply directly without dialog.
-    if (isOpen && user && !user.isAnonymous) {
-        onApply();
+  const handleSubmit = async () => {
+    const user = auth.currentUser;
+    if (!user || !user.isAnonymous) {
+        // This should not happen if the dialog is shown correctly
+        toast({ title: "Error", description: "You are not signed in anonymously.", variant: "destructive" });
         return;
     }
-    setOpen(isOpen);
+
+    if (!email.match(/^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$/)) {
+      toast({ title: "Invalid Email", description: "Please enter a valid email address.", variant: "destructive" });
+      return;
+    }
+     if (password.length < 6) {
+      toast({ title: "Invalid Password", description: "Password must be at least 6 characters.", variant: "destructive" });
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const credential = EmailAuthProvider.credential(email, password);
+      await linkWithCredential(user, credential);
+      // After linking, retry the application
+      await onApply(); 
+      setOpen(false);
+    } catch (error: any) {
+      toast({
+        title: "Account Upgrade Failed",
+        description: error.code === 'auth/email-already-in-use' 
+          ? "An account with this email already exists. Please sign in." 
+          : error.message || "Could not create your account.",
+        variant: "destructive"
+      });
+    } finally {
+      setIsLoading(false);
+    }
   }
 
   return (

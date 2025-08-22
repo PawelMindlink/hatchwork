@@ -4,7 +4,7 @@ export type UserProfile = {
   seniority?: string;
   tools?: string[];
   minSalary?: number;
-  currency?: string;
+  currency?: 'USD' | 'EUR' | 'GBP' | 'PLN';
   regions?: string[];
   [key: string]: any;
 };
@@ -14,7 +14,7 @@ export type Job = {
   title: string;
   company: string;
   location: string;
-  salary: string | { min: number, max?: number, currency: string };
+  salary: { min: number, max?: number, currency: 'USD' | 'EUR' | 'GBP' | 'PLN' };
   hiringRegions: string[];
   description: string;
   tags: string[];
@@ -22,6 +22,9 @@ export type Job = {
   postedAt: any; // Firestore Timestamp
   reasons?: string[];
   score?: number;
+  remote: boolean;
+  employmentType: 'permanent';
+  sourceUrl?: string;
 };
 
 export type ChatMessage = {

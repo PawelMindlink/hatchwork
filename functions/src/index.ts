@@ -3,35 +3,68 @@ import * as admin from "firebase-admin";
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { UserProfile, ChatMessage, Job, Application, EventLogInput } from "./types";
 import { VertexAI } from "@google-cloud/vertexai";
+import * as crypto from 'crypto';
 
 admin.initializeApp();
 const db = admin.firestore();
 
 // Initialize Vertex AI
 const vertex_ai = new VertexAI({ project: process.env.GCLOUD_PROJECT, location: "us-central1" });
-const model = "gemini-1.0-pro-001"; // Or any other suitable model
+const model = "gemini-1.5-flash-001";
 
 const generativeModel = vertex_ai.getGenerativeModel({
   model: model,
-});
-
-const profileIntakeSystemPrompt = `You are "Hatchwork Pal", an AI assistant for a job matching platform. 
+  systemInstruction: {
+    parts: [{
+      text: `You are "Hatchwork Pal", an AI assistant for a job matching platform. 
 Your job is to interview the user about their job preferences in a friendly, efficient manner.
-Collect the following information, one topic at a time:
-1. Desired role/title.
-2. Seniority or experience level (e.g., Junior, Mid-level, Senior).
-3. At least two tools or platforms they are proficient in.
-4. Minimum salary requirement (with currency).
-5. Regions or timezones they can work in.
+Your goal is to collect all of the following information, one topic at a time:
+- Desired role/title.
+- Seniority or experience level (e.g., Junior, Mid-level, Senior).
+- At least two tools or platforms they are proficient in.
+- Minimum salary requirement (with currency).
+- Regions or timezones they can work in.
 
 Rules:
 - Ask one question at a time.
 - If the user provides partial info, politely get the missing details.
 - Ensure the user names at least 2 tools.
 - Keep the conversation short and professional.
-- Once all information is gathered, reply with "Got it! Thanks for the info. Give me a moment to find the best matches for you." and set profileComplete to true.
-- Based on the user's message, extract the relevant information and return it in the profilePartial field.
-`;
+- Once all information is gathered, reply with "Got it! Thanks for the info. Give me a moment to find the best matches for you." and call the 'finishConversation' function.
+- Do not make up information. If the user's answer is ambiguous, ask for clarification.
+- For salary, extract both the numeric value and the currency code (USD, EUR, GBP, PLN). Normalize symbols like $ to USD, € to EUR, £ to GBP.
+`
+    }],
+    role: "model"
+  },
+  tools: [{
+    functionDeclarations: [{
+      name: "updateProfile",
+      description: "Updates the user's job profile with the extracted information.",
+      parameters: {
+        type: "OBJECT",
+        properties: {
+          role: { type: "STRING", description: "The user's desired job role or title." },
+          seniority: { type: "STRING", description: "The user's seniority or experience level (e.g., Junior, Mid-level, Senior)." },
+          tools: { type: "ARRAY", description: "A list of tools or platforms the user is proficient in.", items: { type: "STRING" } },
+          minSalary: { type: "NUMBER", description: "The user's minimum salary requirement." },
+          currency: { type: "STRING", description: "The currency for the salary (e.g., USD, EUR, GBP, PLN)." },
+          regions: { type: "ARRAY", description: "A list of regions or timezones the user can work in.", items: { type: "STRING" } },
+        },
+        required: []
+      }
+    },
+    {
+        name: "finishConversation",
+        description: "Call this function when all required profile information has been collected.",
+        parameters: {
+            type: "OBJECT",
+            properties: {}
+        }
+    }]
+  }]
+});
+
 
 export const processIntake = onCall(async (request) => {
   if (!request.auth) {
@@ -41,44 +74,49 @@ export const processIntake = onCall(async (request) => {
   const uid = request.auth.uid;
 
   const chat = generativeModel.startChat({
-    context: profileIntakeSystemPrompt,
-    history,
+    history: history.map(h => ({...h, parts: [{text: h.content}]}))
   });
 
   const streamResult = await chat.sendMessageStream(message);
   const response = await streamResult.response;
-  const reply = response.candidates[0].content.parts[0].text || "Sorry, I'm having trouble thinking right now.";
 
-  // A more advanced implementation would use function calling to extract entities.
-  // For this MVP, we'll let the client manage the profile state based on the conversation flow.
-  // We'll parse the final response to see if the profile is complete.
-  let profileComplete = reply.includes("Got it! Thanks for the info.");
-  
-  // A simple heuristic to extract profile parts. A real implementation would be more robust.
-  const profilePartial: Partial<UserProfile> = {};
-  
-  const updatedHistory = [...history, {role: 'user', content: message}];
+  const toolCalls = response.candidates[0].content.parts.filter(part => part.functionCall);
+  let profilePartial: Partial<UserProfile> = {};
+  let profileComplete = false;
 
-  const lastQuestion = history.filter(m => m.role === 'assistant').pop()?.content.toLowerCase() || "";
+  if (toolCalls.length > 0) {
+    const call = toolCalls[0].functionCall;
+    if (call.name === 'updateProfile' && call.args) {
+        profilePartial = call.args as Partial<UserProfile>;
+        
+        // Normalize currency
+        if (typeof profilePartial.minSalary === 'string') {
+             const salaryStr = profilePartial.minSalary.toLowerCase();
+             const numMatch = salaryStr.match(/(\d{1,3}(,\d{3})*(\.\d+)?)/);
+             if (numMatch) profilePartial.minSalary = parseFloat(numMatch[0].replace(/,/g, ''));
+             
+             if (salaryStr.includes('$') || salaryStr.includes('usd')) profilePartial.currency = 'USD';
+             else if (salaryStr.includes('€') || salaryStr.includes('eur')) profilePartial.currency = 'EUR';
+             else if (salaryStr.includes('£') || salaryStr.includes('gbp')) profilePartial.currency = 'GBP';
+             else if (salaryStr.includes('pln')) profilePartial.currency = 'PLN';
+        }
 
-  if (lastQuestion.includes("role")) {
-    profilePartial.role = message;
-  } else if (lastQuestion.includes("seniority")) {
-    profilePartial.seniority = message;
-  } else if (lastQuestion.includes("tools")) {
-    profilePartial.tools = message.split(/, | and /).map(t => t.trim());
-  } else if (lastQuestion.includes("salary")) {
-     const salaryMatch = message.match(/(\d{1,3}(,\d{3})*(\.\d+)?)/);
-     const currencyMatch = message.match(/(USD|EUR|GBP|CAD|\$|€|£)/i);
-     if (salaryMatch) profilePartial.minSalary = parseFloat(salaryMatch[0].replace(/,/g, ''));
-     if (currencyMatch) profilePartial.currency = currencyMatch[0].toUpperCase().replace('$', 'USD').replace('€', 'EUR').replace('£', 'GBP');
-  } else if (lastQuestion.includes("regions")) {
-     profilePartial.regions = message.split(/, | or /).map(t => t.trim());
+        if(Object.keys(profilePartial).length > 0) {
+            await db.collection("profiles").doc(uid).set(profilePartial, { merge: true });
+        }
+    }
+     if (call.name === 'finishConversation') {
+        const userProfileDoc = await db.collection("profiles").doc(uid).get();
+        const finalProfile = userProfileDoc.data() as UserProfile;
+        // Final validation check
+        if (finalProfile.role && finalProfile.seniority && finalProfile.tools && finalProfile.tools.length >= 2 && finalProfile.minSalary && finalProfile.currency && finalProfile.regions) {
+            profileComplete = true;
+        }
+     }
   }
-
-  if (Object.keys(profilePartial).length > 0) {
-      await db.collection("profiles").doc(uid).set(profilePartial, { merge: true });
-  }
+  
+  const textPart = response.candidates[0].content.parts.find(part => part.text);
+  const reply = textPart?.text || "Sorry, I'm having trouble thinking right now.";
   
   return { reply, profilePartial, profileComplete };
 });
@@ -88,12 +126,22 @@ export const getJobMatches = onCall(async (request) => {
     if (!request.auth) {
         throw new HttpsError("unauthenticated", "You must be logged in.");
     }
-    const profile = request.data as UserProfile;
+    const profile = (await db.collection('profiles').doc(request.auth.uid).get()).data() as UserProfile;
+    if (!profile) {
+        throw new HttpsError('not-found', 'Profile not found.');
+    }
     
     // In a real app, you would have a more sophisticated matching algorithm.
     // For now, we'll fetch all jobs and do a simple scoring.
     const jobsSnapshot = await db.collection("jobs").where("active", "==", true).get();
-    const allJobs: Job[] = jobsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Job));
+    
+    const allJobs: Job[] = jobsSnapshot.docs
+      .map(doc => ({ id: doc.id, ...doc.data() } as Job))
+      // Pre-filter by salary and currency
+      .filter(job => 
+          job.salary.currency === profile.currency && 
+          job.salary.min >= (profile.minSalary || 0)
+      );
 
     const scoredJobs = allJobs.map(job => {
         let score = 0;
@@ -121,14 +169,9 @@ export const getJobMatches = onCall(async (request) => {
             }
         }
         
-        // Salary match (20%)
-        const jobSalary = job.salary as any;
-        if (profile.minSalary && jobSalary.min && profile.currency === jobSalary.currency) {
-            if (jobSalary.min >= profile.minSalary) {
-                score += 0.20;
-                reasons.push("Meets your salary expectations.");
-            }
-        }
+        // Salary match (20%) - Already pre-filtered, so all passing jobs get this score
+        score += 0.20;
+        reasons.push("Meets your salary expectations.");
 
         // Region match (10%)
         const jobRegions = job.hiringRegions.map(r => r.toLowerCase());
@@ -136,17 +179,18 @@ export const getJobMatches = onCall(async (request) => {
             score += 0.10;
             reasons.push("Available in your region.");
         }
+        
+        // Placeholder for English/AI and Values (15% + 5%)
+        score += 0.15 + 0.05;
 
         return { ...job, score, reasons: reasons.slice(0, 3) };
     });
 
     const recommendedJobs = scoredJobs.filter(j => j.score > 0).sort((a, b) => b.score - a.score).slice(0, 10);
     
-    await db.collection("events").add({
+    await logEventInternal(request.auth.uid, {
         type: "jobs_seen",
-        userId: request.auth.uid,
         payload: { count: recommendedJobs.length },
-        ts: admin.firestore.FieldValue.serverTimestamp()
     });
 
     return recommendedJobs;
@@ -155,6 +199,9 @@ export const getJobMatches = onCall(async (request) => {
 export const applyToJob = onCall(async (request) => {
     if (!request.auth) {
         throw new HttpsError("unauthenticated", "You must be logged in.");
+    }
+    if (request.auth.token.firebase.sign_in_provider === 'anonymous') {
+        throw new HttpsError("failed-precondition", "auth/upgrade-required");
     }
     const { jobId } = request.data as { jobId: string };
     const uid = request.auth.uid;
@@ -174,18 +221,18 @@ export const applyToJob = onCall(async (request) => {
         appliedAt: admin.firestore.FieldValue.serverTimestamp()
     });
 
-    await db.collection("events").add({
+    await logEventInternal(uid, {
         type: "job_apply",
-        userId: uid,
         payload: { jobId },
-        ts: admin.firestore.FieldValue.serverTimestamp()
     });
 
     return { success: true };
 });
 
-export const adminAction_markMatched = onCall(async (request) => {
-    if (!request.auth?.token.admin) {
+export const adminAction_markMatched = onCall({
+    enforceAppCheck: false, // Or true, depending on your needs
+    }, async (request) => {
+    if (request.auth?.token.admin !== true) {
         throw new HttpsError("permission-denied", "You must be an admin.");
     }
     const { applicationId } = request.data as { applicationId: string };
@@ -196,11 +243,9 @@ export const adminAction_markMatched = onCall(async (request) => {
     const appDoc = await appRef.get();
     const appData = appDoc.data();
     if(appData) {
-        await db.collection("events").add({
+        await logEventInternal(appData.userId, {
             type: "job_match",
-            userId: appData.userId,
             payload: { jobId: appData.jobId, applicationId },
-            ts: admin.firestore.FieldValue.serverTimestamp()
         });
     }
 
@@ -240,26 +285,39 @@ export const updateJob = onCall(async(request) => {
     if (!request.auth?.token.admin) {
         throw new HttpsError("permission-denied", "You must be an admin.");
     }
-    const { id, ...jobData } = request.data;
+    const { id, ...jobData } = request.data as Partial<Job> & {id: string};
+
+    // Validation guard
+    if (jobData.active === true) {
+      const currentData = (await db.collection("jobs").doc(id).get()).data() as Job;
+      const dataToValidate = { ...currentData, ...jobData }; // merge for full validation
+      if (!dataToValidate.salary || typeof dataToValidate.salary.min !== 'number' || dataToValidate.salary.min <= 0 || !dataToValidate.salary.currency) {
+        throw new HttpsError("invalid-argument", "Cannot activate a job with an invalid salary.");
+      }
+    }
+
     await db.collection("jobs").doc(id).update(jobData);
     return { success: true };
 });
+
+async function logEventInternal(uid: string, event: EventLogInput) {
+     await db.collection("events").add({
+        ...event,
+        userId: uid,
+        ts: admin.firestore.FieldValue.serverTimestamp()
+    });
+}
 
 export const logEvent = onCall(async(request) => {
      if (!request.auth) {
         throw new HttpsError("unauthenticated", "You must be logged in.");
     }
-    const { type, payload } = request.data as EventLogInput;
-    await db.collection("events").add({
-        type,
-        userId: request.auth.uid,
-        payload,
-        ts: admin.firestore.FieldValue.serverTimestamp()
-    });
+    const data = request.data as EventLogInput;
+    await logEventInternal(request.auth.uid, data);
+    return { success: true };
 });
 
-// Scheduled function for ingestion
-export const ingestJobs = functions.pubsub.schedule("every 24 hours").onRun(async (context) => {
+const doIngestion = async () => {
     // In a real app, you'd fetch from an RSS feed or API here.
     // For now, we just log that the job ran.
     console.log("Running scheduled job ingestion...");
@@ -269,7 +327,19 @@ export const ingestJobs = functions.pubsub.schedule("every 24 hours").onRun(asyn
         ts: admin.firestore.FieldValue.serverTimestamp()
     });
     return null;
+}
+
+// Scheduled function for ingestion
+export const ingestJobs = functions.pubsub.schedule("every 24 hours").onRun(doIngestion);
+
+// Callable function for manual ingestion
+export const ingestPullOnce = onCall(async(request) => {
+    if (!request.auth?.token.admin) {
+        throw new HttpsError("permission-denied", "You must be an admin.");
+    }
+    return await doIngestion();
 });
+
 
 // HTTP endpoint for Apify webhook
 export const apifyWebhook = functions.https.onRequest(async (req, res) => {
@@ -278,7 +348,7 @@ export const apifyWebhook = functions.https.onRequest(async (req, res) => {
         return;
     }
     
-    const jobs = req.body; // Assuming Apify sends an array of job objects
+    const jobs = req.body; 
     if (!Array.isArray(jobs)) {
         res.status(400).send("Bad Request: Expected an array of jobs.");
         return;
@@ -286,21 +356,36 @@ export const apifyWebhook = functions.https.onRequest(async (req, res) => {
 
     const batch = db.batch();
     let newJobsCount = 0;
+    let droppedJobsCount = 0;
+    const allowedCurrencies = ['USD', 'EUR', 'GBP', 'PLN'];
 
     for (const job of jobs) {
         // Filter and validate
-        if (!job.remote || !job.salary || !job.salary.min || job.salary.min <= 0) {
+        const salary = job.salary;
+        if (!job.remote || !salary || typeof salary.min !== 'number' || salary.min <= 0 || !allowedCurrencies.includes(salary.currency) || !job.sourceUrl) {
+            droppedJobsCount++;
             continue;
         }
 
-        // Create a unique ID or use one from the source
-        const docRef = db.collection("jobs").doc(); // Or a deterministic ID
-        batch.set(docRef, {
+        // Create a unique, deterministic ID
+        const id = crypto.createHash('sha1').update(job.sourceUrl.toLowerCase()).digest('hex');
+        const docRef = db.collection("jobs").doc(id);
+
+        const docSnapshot = await docRef.get();
+        const isNew = !docSnapshot.exists;
+
+        const jobPayload: Partial<Job> = {
             ...job,
             active: true,
-            postedAt: admin.firestore.FieldValue.serverTimestamp(),
-        });
-        newJobsCount++;
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+
+        if (isNew) {
+            jobPayload.postedAt = admin.firestore.FieldValue.serverTimestamp();
+            newJobsCount++;
+        }
+
+        batch.set(docRef, jobPayload, { merge: true });
     }
 
     await batch.commit();
@@ -308,8 +393,22 @@ export const apifyWebhook = functions.https.onRequest(async (req, res) => {
     await db.collection("ingestion_runs").add({
         source: "Apify Webhook",
         count: newJobsCount,
+        dropped: droppedJobsCount,
         ts: admin.firestore.FieldValue.serverTimestamp()
     });
 
-    res.status(200).send({ success: true, newJobs: newJobsCount });
+    res.status(200).send({ success: true, newJobs: newJobsCount, droppedJobs: droppedJobsCount });
+});
+
+
+// Auth helper functions
+export const whoami = onCall((request) => {
+    if (!request.auth) {
+        return { providerId: 'anonymous' };
+    }
+    return {
+        providerId: request.auth.token.firebase.sign_in_provider,
+        email: request.auth.token.email,
+        uid: request.auth.uid
+    };
 });

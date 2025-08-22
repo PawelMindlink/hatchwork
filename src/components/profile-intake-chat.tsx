@@ -45,33 +45,32 @@ export function ProfileIntakeChat({ onComplete }: ProfileIntakeChatProps) {
     if (!input.trim() || isLoading) return;
 
     const userMessage: ChatMessage = { role: 'user', content: input };
-    setMessages((prev) => [...prev, userMessage]);
+    const currentMessages = [...messages, userMessage];
+    setMessages(currentMessages);
     setInput('');
     setIsLoading(true);
 
     try {
-      const conversationHistory = messages.map(msg => ({
-        role: msg.role,
+      // Pass only the non-assistant messages for a cleaner history
+      const historyForModel = currentMessages.map(msg => ({
+        role: msg.role === 'assistant' ? 'model' as const : 'user' as const,
         content: msg.content
       }));
 
+
       const result = await runProfileIntake({
         message: input,
-        history: conversationHistory,
+        history: historyForModel,
       });
 
       setMessages((prev) => [...prev, { role: 'assistant', content: result.reply }]);
       
-      if (result.profilePartial) {
-        const updatedProfile = { ...profile, ...result.profilePartial };
-        setProfile(updatedProfile);
-      }
+      const updatedProfile = { ...profile, ...result.profilePartial };
+      setProfile(updatedProfile);
       
-      if (result.profileComplete && result.profilePartial) {
-        const finalProfile = { ...profile, ...result.profilePartial };
-        setProfile(finalProfile);
-        logEvent({ type: 'profile_updated', payload: { profile: finalProfile } });
-        onComplete(finalProfile);
+      if (result.profileComplete) {
+        logEvent({ type: 'profile_updated', payload: { profile: updatedProfile } });
+        onComplete(updatedProfile);
       }
     } catch (error) {
       console.error('Error with profile intake:', error);
