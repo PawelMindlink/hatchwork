@@ -19,6 +19,11 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Input } from './ui/input';
 import { useToast } from '@/hooks/use-toast';
+import { getAuth, linkWithCredential, EmailAuthProvider } from 'firebase/auth';
+import { firebaseApp } from '@/lib/firebase';
+import { applyToJob, logEvent } from '@/app/actions';
+
+const auth = getAuth(firebaseApp);
 
 type JobCardProps = {
   job: Job;
@@ -27,16 +32,34 @@ type JobCardProps = {
 
 export function JobCard({ job, onRemove }: JobCardProps) {
   const [isSkipped, setIsSkipped] = useState(false);
+  const [isApplied, setIsApplied] = useState(false);
 
   const handleSkip = () => {
     setIsSkipped(true);
+    logEvent({ type: 'job_pass', payload: { jobId: job.id } });
     setTimeout(() => onRemove(job.id), 300);
   };
   
-  const handleApply = (email: string) => {
-    console.log(`Applying to ${job.title} with email ${email}`);
-    handleSkip();
+  const handleApply = async () => {
+    try {
+      await applyToJob({ jobId: job.id });
+      setIsApplied(true);
+      setTimeout(() => onRemove(job.id), 300);
+      toast({
+        title: "Application Sent!",
+        description: `Your application for ${job.title} has been submitted.`,
+      });
+    } catch(error: any) {
+      console.error("Apply failed", error);
+      toast({
+        title: "Application Failed",
+        description: error.message || "There was an error submitting your application.",
+        variant: "destructive"
+      });
+    }
   }
+
+  const { toast } = useToast();
 
   return (
     <Card className={`transition-all duration-300 ${isSkipped ? 'opacity-0 scale-95' : 'opacity-100 scale-100'} flex flex-col`}>
@@ -64,62 +87,100 @@ export function JobCard({ job, onRemove }: JobCardProps) {
         </div>
       </CardContent>
       <CardFooter className="grid grid-cols-2 gap-2">
-        <Button variant="outline" onClick={handleSkip}>
+        <Button variant="outline" onClick={handleSkip} disabled={isApplied}>
           <XCircle className="w-4 h-4 mr-2" />
           Skip
         </Button>
-        <ApplyDialog onApply={handleApply} jobTitle={job.title}/>
+        <ApplyDialog onApply={handleApply} jobTitle={job.title} isApplied={isApplied}/>
       </CardFooter>
     </Card>
   );
 }
 
-function ApplyDialog({ onApply, jobTitle }: { onApply: (email: string) => void, jobTitle: string }) {
+function ApplyDialog({ onApply, jobTitle, isApplied }: { onApply: () => Promise<void>, jobTitle: string, isApplied: boolean }) {
   const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [open, setOpen] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
   const { toast } = useToast();
+  const user = auth.currentUser;
 
-  const handleSubmit = () => {
-    if (email.match(/^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$/)) {
-      onApply(email);
-      toast({
-        title: "Application Sent!",
-        description: `Your application for ${jobTitle} has been submitted.`,
-      });
-      setOpen(false);
-    } else {
+  const handleSubmit = async () => {
+    if (user?.isAnonymous) {
+      if (!email.match(/^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$/)) {
+        toast({ title: "Invalid Email", description: "Please enter a valid email address.", variant: "destructive" });
+        return;
+      }
+       if (password.length < 6) {
+        toast({ title: "Invalid Password", description: "Password must be at least 6 characters.", variant: "destructive" });
+        return;
+      }
+      setIsLoading(true);
+      try {
+        const credential = EmailAuthProvider.credential(email, password);
+        await linkWithCredential(user, credential);
+        await onApply();
+        setOpen(false);
+      } catch (error: any) {
         toast({
-            title: "Invalid Email",
-            description: "Please enter a valid email address.",
-            variant: "destructive"
-        })
+          title: "Account Upgrade Failed",
+          description: error.message || "Could not create your account.",
+          variant: "destructive"
+        });
+      } finally {
+        setIsLoading(false);
+      }
+    } else {
+      setIsLoading(true);
+      await onApply();
+      setOpen(false);
+      setIsLoading(false);
     }
+  }
+  
+  const handleOpenChange = (isOpen: boolean) => {
+    if (isLoading) return;
+    // If user is not anonymous, just apply directly without dialog.
+    if (isOpen && user && !user.isAnonymous) {
+        onApply();
+        return;
+    }
+    setOpen(isOpen);
   }
 
   return (
-    <AlertDialog open={open} onOpenChange={setOpen}>
+    <AlertDialog open={open} onOpenChange={handleOpenChange}>
       <AlertDialogTrigger asChild>
-        <Button className="bg-accent hover:bg-accent/90 text-accent-foreground">
-          <CheckCircle className="w-4 h-4 mr-2" />
-          Apply
+        <Button className="bg-accent hover:bg-accent/90 text-accent-foreground" disabled={isApplied || isLoading}>
+          {isApplied ? <><CheckCircle className="w-4 h-4 mr-2" />Applied</> : <><CheckCircle className="w-4 h-4 mr-2" />Apply</>}
         </Button>
       </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Apply for {jobTitle}</AlertDialogTitle>
           <AlertDialogDescription>
-            Enter your email to apply. We'll use this to track your applications and keep you updated.
+            Create an account to apply. We'll use your email to track your applications and keep you updated.
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <Input 
-          type="email" 
-          placeholder="your.email@example.com" 
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-        />
+        <div className="space-y-4">
+          <Input 
+            type="email" 
+            placeholder="your.email@example.com" 
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+          />
+          <Input 
+            type="password" 
+            placeholder="Create a password" 
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </div>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction onClick={handleSubmit} disabled={!email}>Submit Application</AlertDialogAction>
+          <AlertDialogAction onClick={handleSubmit} disabled={isLoading || !email || !password}>
+            {isLoading ? 'Applying...' : 'Submit Application'}
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

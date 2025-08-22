@@ -1,8 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect, type FormEvent } from 'react';
-import { runProfileIntake } from '@/app/actions';
-import { type UserProfile } from '@/app/page';
+import { runProfileIntake, logEvent } from '@/app/actions';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -10,18 +9,15 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Bot, User, Loader2, Send } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { type UserProfile, type ChatMessage } from '@/lib/types';
 
-type Message = {
-  role: 'user' | 'assistant';
-  content: string;
-};
 
 type ProfileIntakeChatProps = {
   onComplete: (profile: UserProfile) => void;
 };
 
 export function ProfileIntakeChat({ onComplete }: ProfileIntakeChatProps) {
-  const [messages, setMessages] = useState<Message[]>([
+  const [messages, setMessages] = useState<ChatMessage[]>([
     {
       role: 'assistant',
       content: "Hello! I'm here to help you find your next job. To start, could you tell me what kind of role you're looking for?",
@@ -37,13 +33,18 @@ export function ProfileIntakeChat({ onComplete }: ProfileIntakeChatProps) {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }
 
+  useEffect(() => {
+    // Log chat_start event when component mounts
+    logEvent({ type: 'chat_start', payload: {} });
+  }, []);
+
   useEffect(scrollToBottom, [messages, isLoading]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!input.trim() || isLoading) return;
 
-    const userMessage: Message = { role: 'user', content: input };
+    const userMessage: ChatMessage = { role: 'user', content: input };
     setMessages((prev) => [...prev, userMessage]);
     setInput('');
     setIsLoading(true);
@@ -56,16 +57,21 @@ export function ProfileIntakeChat({ onComplete }: ProfileIntakeChatProps) {
 
       const result = await runProfileIntake({
         message: input,
-        conversationHistory,
+        history: conversationHistory,
       });
 
       setMessages((prev) => [...prev, { role: 'assistant', content: result.reply }]);
       
-      const updatedProfile = { ...profile, ...result.profileUpdate };
-      setProfile(updatedProfile);
-
-      if (result.isProfileComplete) {
-        onComplete(updatedProfile);
+      if (result.profilePartial) {
+        const updatedProfile = { ...profile, ...result.profilePartial };
+        setProfile(updatedProfile);
+      }
+      
+      if (result.profileComplete && result.profilePartial) {
+        const finalProfile = { ...profile, ...result.profilePartial };
+        setProfile(finalProfile);
+        logEvent({ type: 'profile_updated', payload: { profile: finalProfile } });
+        onComplete(finalProfile);
       }
     } catch (error) {
       console.error('Error with profile intake:', error);
