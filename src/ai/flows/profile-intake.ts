@@ -45,7 +45,7 @@ const profileIntakePrompt = ai.definePrompt({
 
   Here's the conversation history:
   {{#each conversationHistory}}
-    {{#if (eq role \"user\")}}
+    {{#if (this.role == "user")}}
       User: {{{content}}}
     {{else}}
       Assistant: {{{content}}}
@@ -58,7 +58,7 @@ const profileIntakePrompt = ai.definePrompt({
   Focus on role preferences, experience, and skills.
   Keep your replies concise and professional.
   If a clarification is needed, ask a question.
-  Example: profileUpdate: {\"desiredRole\": \"Software Engineer\", \"yearsOfExperience\": 5, \"skills\": [\"JavaScript\", \"React\", \"Node.js\"]}
+  Example: profileUpdate: {"desiredRole": "Software Engineer", "yearsOfExperience": 5, "skills": ["JavaScript", "React", "Node.js"]}
   `,
 });
 
