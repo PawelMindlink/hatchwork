@@ -41,16 +41,13 @@ const profileIntakePrompt = ai.definePrompt({
   Your goal is to collect information about their role preferences and experience in a conversational manner.
   Based on the user's input, suggest updates to their profile and determine if the profile is complete.
 
-  Here's the user's message: {{{message}}}
-
   Here's the conversation history:
   {{#each conversationHistory}}
-    {{#if (this.role == "user")}}
-      User: {{{this.content}}}
-    {{else}}
-      Assistant: {{{this.content}}}
-    {{/if}}
+    {{role}}: {{{content}}}
   {{/each}}
+  
+  And here's the latest message from the user:
+  user: {{{message}}}
 
   Reply to the user and provide profile updates if possible. Set isProfileComplete to true when you have enough information.
   The profileUpdate field should be a JSON object containing the fields to update in the profile. Only include fields that you are very certain about.
