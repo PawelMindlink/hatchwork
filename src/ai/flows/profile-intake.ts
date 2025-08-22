@@ -46,9 +46,9 @@ const profileIntakePrompt = ai.definePrompt({
   Here's the conversation history:
   {{#each conversationHistory}}
     {{#if (this.role == "user")}}
-      User: {{{content}}}
+      User: {{{this.content}}}
     {{else}}
-      Assistant: {{{content}}}
+      Assistant: {{{this.content}}}
     {{/if}}
   {{/each}}
 
