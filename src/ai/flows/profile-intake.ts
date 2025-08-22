@@ -24,7 +24,11 @@ export type ProfileIntakeInput = z.infer<typeof ProfileIntakeInputSchema>;
 
 const ProfileIntakeOutputSchema = z.object({
   reply: z.string().describe('The reply to the user.'),
-  profileUpdate: z.record(z.string(), z.any()).optional().describe('The suggested profile updates based on the conversation.'),
+  profileUpdate: z.object({
+    desiredRole: z.string().optional().describe("The user's desired job role or title."),
+    yearsOfExperience: z.number().optional().describe("The user's years of professional experience."),
+    skills: z.array(z.string()).optional().describe("A list of the user's skills."),
+  }).optional().describe('The suggested profile updates based on the conversation.'),
   isProfileComplete: z.boolean().describe('Whether the profile is complete.'),
 });
 export type ProfileIntakeOutput = z.infer<typeof ProfileIntakeOutputSchema>;
@@ -43,7 +47,11 @@ const profileIntakePrompt = ai.definePrompt({
 
   Here's the conversation history:
   {{#each conversationHistory}}
-    {{role}}: {{{content}}}
+    {{#if this.role === 'user'}}
+      user: {{{this.content}}}
+    {{else}}
+      assistant: {{{this.content}}}
+    {{/if}}
   {{/each}}
   
   And here's the latest message from the user:
